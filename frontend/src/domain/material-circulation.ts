@@ -2,6 +2,7 @@ export const formats = ['正文', '强调', '重点', '删除线'] as const
 export const scopes = ['对方可阅', '仅供经办'] as const
 const storageKey = 'contract-review-desk:circulation:v1'
 const maxIntakeSize = 256 * 1024
+const maxReceiptSize = 8 * 1024
 
 export type Format = (typeof formats)[number]
 export type Scope = (typeof scopes)[number]
@@ -22,7 +23,32 @@ export type Copy = {
   issuedAt: string
 }
 export type Receipt = { reference: string; copyDigest: string; acknowledgedAt: string }
-export type Delivery = { copy: Copy; acknowledgedAt: string | null; archivedAt: string | null; receipt?: Receipt }
+export type Supplement = {
+  id: string
+  receipt: Receipt
+  state: '待复核' | '已确认' | '已撤回'
+  recordedAt: string
+  recordedBy: string
+  withdrawal: { reason: string; withdrawnAt: string; withdrawnBy: string } | null
+}
+export type ArchiveCredential = {
+  id: string
+  reference: string
+  copyDigest: string
+  archivedAt: string
+  archivedBy: string
+  receiptAcknowledgedAt: string
+  receiptCopyDigest: string
+}
+export type Delivery = {
+  copy: Copy
+  acknowledgedAt: string | null
+  archivedAt: string | null
+  receipt?: Receipt
+  supplements: Supplement[]
+  archive: ArchiveCredential | null
+  copyDigest?: string
+}
 export type ReturnedEdit = { reference: string; copyDigest: string; sectionId: string; replacement: string }
 export type ReplyRecord = { edit: ReturnedEdit; nextReference: string | null }
 export type Dispatch = {
@@ -31,7 +57,58 @@ export type Dispatch = {
   references: string[]
   createdAt: string
 }
-export type Docket = { reviews: Review[]; deliveries: Delivery[]; replies: ReplyRecord[]; dispatches: Dispatch[] }
+
+/** 签发件当前的收件与存档凭据，供台账和续办窗口比对同一实件。 */
+export type DeliveryState = {
+  acknowledgedAt: string | null
+  archivedAt: string | null
+  receiptAcknowledgedAt: string | null
+  supplementCount: number
+}
+
+/**
+ * 核对到一半的回执草稿：同一工作台关闭或换标签后仍能续办。
+ * copyDigest 把草稿钉在实际交付件的正文摘要上，续办窗口据此确认对应关系。
+ */
+export type ReceiptCheckDraft = {
+  id: string
+  reference: string
+  copyDigest: string
+  receipt: Receipt
+  checkedAt: string
+  checkedBy: string
+  note: string
+  base: DeliveryState
+  state: '核对中' | '已办' | '已失效'
+  archiveId: string | null
+  /** 若这次检查用的是补充签收，记下其编号，便于在撤回后判定不能照原样办结。 */
+  supplementId?: string | null
+}
+
+export type HandoverCredential = {
+  id: string
+  reference: string
+  copyDigest: string
+  receiptCopyDigest: string
+  receiptAcknowledgedAt: string
+  checkedAt: string
+  checkedBy: string
+  note: string
+  state: '待续办' | '已使用' | '已失效'
+  /** 已使用后新的复核人补录实际首次回执的时间。 */
+  actualReceiptAcknowledgedAt: string | null
+  archivedAt: string | null
+  archivedBy: string | null
+}
+
+export type Docket = {
+  reviews: Review[]
+  deliveries: Delivery[]
+  replies: ReplyRecord[]
+  dispatches: Dispatch[]
+  drafts: ReceiptCheckDraft[]
+  handovers: HandoverCredential[]
+}
 
 export const samplePacket: Packet = {
   documentId: 'HT-041', revision: 'R1', counterparty: '北岭设备合作方',
@@ -60,7 +137,7 @@ function editionId(value: unknown, label: string): string {
 }
 
 function parseDocument(input: string, label: string, maxSize = maxIntakeSize): Record<string, unknown> {
-  if (new TextEncoder().encode(input).length > maxSize) throw new Error(`${label}超过 ${maxSize / 1024} KiB`)
+  if (new TextEncoder().encode(input).length > maxSize) throw new Error(`${label}超过 ${Math.round(maxSize / 1024)} KiB`)
   let value: unknown
   try {
     value = JSON.parse(input)
@@ -105,11 +182,24 @@ export function counterpartySections(packet: Packet): Section[] {
   return packet.sections.filter(section => section.scope === '对方可阅')
 }
 
+function normalizeDelivery(delivery: Delivery): Delivery {
+  delivery.supplements ??= []
+  delivery.archive ??= null
+  return delivery
+}
+
 export function loadDocket(storage: Storage): Docket {
   const saved = storage.getItem(storageKey)
-  if (!saved) return { reviews: [], deliveries: [], replies: [], dispatches: [] }
+  if (!saved) return { reviews: [], deliveries: [], replies: [], dispatches: [], drafts: [], handovers: [] }
   const docket = JSON.parse(saved) as Docket
-  return { ...docket, replies: docket.replies ?? [], dispatches: docket.dispatches ?? [] }
+  return {
+    reviews: docket.reviews ?? [],
+    replies: docket.replies ?? [],
+    dispatches: docket.dispatches ?? [],
+    drafts: docket.drafts ?? [],
+    handovers: docket.handovers ?? [],
+    deliveries: (docket.deliveries ?? []).map(normalizeDelivery),
+  }
 }
 
 export function updateDocket(storage: Storage, change: (current: Docket) => void): Docket {
@@ -132,7 +222,7 @@ export function issue(docket: Docket, key: string, date: string) {
   const sections = counterpartySections(review.packet)
   if (!sections.length) throw new Error('材料没有可交付正文，无法签发')
   const copy = { reference: key, documentId, revision, counterparty, sections, issuedAt: date }
-  docket.deliveries.push({ copy, acknowledgedAt: null, archivedAt: null })
+  docket.deliveries.push({ copy, acknowledgedAt: null, archivedAt: null, supplements: [], archive: null })
   review.state = '已签发'
 }
 
@@ -148,21 +238,281 @@ function pendingReview(docket: Docket, key: string): Review {
   return review
 }
 
+export function findDelivery(docket: Docket, reference: string): Delivery {
+  const delivery = docket.deliveries.find(item => item.copy.reference === reference)
+  if (!delivery) throw new Error('请先选中要办理的签发件')
+  return normalizeDelivery(delivery)
+}
+
+/** 台账上显示的当前凭据；只有正式登记的回执与档案凭据会出现在这里，补充签收与撤回不改变它。 */
+export function deliveryState(delivery: Delivery): DeliveryState {
+  return {
+    acknowledgedAt: delivery.acknowledgedAt,
+    archivedAt: delivery.archivedAt,
+    receiptAcknowledgedAt: delivery.receipt?.acknowledgedAt ?? null,
+    supplementCount: delivery.supplements?.length ?? 0,
+  }
+}
+
+/**
+ * 核验一次回执检查是否仍能照原样完成。
+ * 返回 null 表示可以继续；否则给出冲突原因，说明台账期间发生了什么。
+ */
+export function checkConflict(delivery: Delivery, draft: ReceiptCheckDraft): string | null {
+  const state = deliveryState(delivery)
+  if (delivery.copyDigest && delivery.copyDigest !== draft.copyDigest) {
+    return '实际交付件的正文已经变化，这次检查对应的不是同一份交付件。'
+  }
+  // 只有本次检查自己依据的补充件被撤回时才阻断；其他补充签收的撤回不影响首次回执。
+  const supplement = draft.supplementId
+    ? delivery.supplements.find(item => item.id === draft.supplementId)
+    : undefined
+  if (supplement?.state === '已撤回') {
+    return '这次检查依据的补充签收已撤回，首次回执仍以正式原件为准，不能按原样办结。'
+  }
+  if (state.archivedAt) return '这次回执检查期间，该签发件已由另一笔签收办结归档；请回到台账核对，不要重复出具凭据。'
+  if (state.acknowledgedAt && state.acknowledgedAt !== draft.base.acknowledgedAt) {
+    return '这次回执检查期间，另一笔签收已登记正式收件回执；当前操作不能照原样完成，请先核对台账。'
+  }
+  if (state.receiptAcknowledgedAt && state.receiptAcknowledgedAt !== draft.base.receiptAcknowledgedAt) {
+    return '这次回执检查期间，已核入另一份收件回执；当前检查不能再按原样登记。'
+  }
+  return null
+}
+
+/** 核对结果暂存为草稿：不改变台账，关掉或换标签后仍可续办。 */
+export function saveCheckDraft(docket: Docket, draft: Omit<ReceiptCheckDraft, 'id' | 'state' | 'archiveId'>): ReceiptCheckDraft {
+  if (!draft.reference || !draft.copyDigest) throw new Error('回执检查缺少实际交付件，无法暂存')
+  const existing = docket.drafts.find(item => item.reference === draft.reference && item.state === '核对中')
+  if (existing) {
+    existing.receipt = draft.receipt
+    existing.copyDigest = draft.copyDigest
+    existing.checkedAt = draft.checkedAt
+    existing.checkedBy = draft.checkedBy
+    existing.note = draft.note
+    existing.base = draft.base
+    return existing
+  }
+  const saved: ReceiptCheckDraft = { ...draft, id: newId('draft'), state: '核对中', archiveId: null }
+  docket.drafts.push(saved)
+  return saved
+}
+
+export function dropCheckDraft(docket: Docket, id: string) {
+  const draft = docket.drafts.find(item => item.id === id)
+  if (draft && draft.state === '核对中') draft.state = '已失效'
+}
+
+/**
+ * 用暂存的回执检查正式办结首次存档。
+ * 办理前重新读一次台账；如别处已有别的签收或归档，则拒绝并说明冲突。
+ */
+export function completeCheckDraft(docket: Docket, id: string, actor: string, date: string): ArchiveCredential {
+  const draft = docket.drafts.find(item => item.id === id)
+  if (!draft) throw new Error('没有找到这次回执检查')
+  if (draft.state === '已办') throw new Error('这次回执检查已经办结，请勿重复出具凭据')
+  if (draft.state === '已失效') throw new Error('这次回执检查已经失效，请重新核对回执文件')
+  const delivery = findDelivery(docket, draft.reference)
+  const conflict = checkConflict(delivery, draft)
+  if (conflict) throw new Error(conflict)
+  if (delivery.receipt && delivery.receipt.acknowledgedAt !== draft.receipt.acknowledgedAt) {
+    throw new Error('该签发件已登记另一份收件回执，不能再用这次检查出具凭据')
+  }
+  const supplement = draft.supplementId
+    ? delivery.supplements.find(item => item.id === draft.supplementId)
+    : undefined
+  if (supplement && supplement.state === '已撤回') {
+    throw new Error('这次检查依据的补充签收已撤回，不能按原样办结；请重新核对真正的首次回执。')
+  }
+  delivery.receipt = { ...draft.receipt }
+  delivery.acknowledgedAt = draft.receipt.acknowledgedAt
+  delivery.copyDigest = draft.copyDigest
+  if (supplement && supplement.state === '待复核') supplement.state = '已确认'
+  const credential = archiveDelivery(docket, delivery, actor, date)
+  draft.state = '已办'
+  draft.archiveId = credential.id
+  return credential
+}
+
+function archiveDelivery(docket: Docket, delivery: Delivery, actor: string, date: string): ArchiveCredential {
+  if (!delivery.receipt) throw new Error('请先核对收件回执文件，再归档')
+  if (delivery.archive) throw new Error('该签发件已经归档，不能重复出具存档凭据')
+  delivery.archivedAt = date
+  const credential: ArchiveCredential = {
+    id: newId('archive'),
+    reference: delivery.copy.reference,
+    copyDigest: delivery.copyDigest ?? '',
+    archivedAt: date,
+    archivedBy: actor,
+    receiptAcknowledgedAt: delivery.receipt.acknowledgedAt,
+    receiptCopyDigest: delivery.receipt.copyDigest,
+  }
+  delivery.archive = credential
+  return credential
+}
+
+/**
+ * 为下一班生成一份能实际续办的现场核验凭据。
+ * 凭据只记录本次现场核对到的回执，不代替正式回执，也不改变台账。
+ */
+export function prepareHandover(docket: Docket, draftId: string, actor: string, date: string, note: string): HandoverCredential {
+  const draft = docket.drafts.find(item => item.id === draftId)
+  if (!draft) throw new Error('没有找到这次回执检查')
+  if (draft.state !== '核对中') throw new Error('这次回执检查已经办结或失效，不能生成续办凭据')
+  const delivery = findDelivery(docket, draft.reference)
+  const conflict = checkConflict(delivery, draft)
+  if (conflict) throw new Error(conflict)
+  const credential: HandoverCredential = {
+    id: newId('handover'),
+    reference: draft.reference,
+    copyDigest: draft.copyDigest,
+    receiptCopyDigest: draft.receipt.copyDigest,
+    receiptAcknowledgedAt: draft.receipt.acknowledgedAt,
+    checkedAt: date,
+    checkedBy: actor,
+    note: `${draft.note}${draft.note ? '；' : ''}${text(note, '续办说明', 500)}`,
+    state: '待续办',
+    actualReceiptAcknowledgedAt: null,
+    archivedAt: null,
+    archivedBy: null,
+  }
+  docket.handovers.push(credential)
+  return credential
+}
+
+export type HandoverClaim = { checkedAt: string; checkedBy: string; note: string }
+
+/**
+ * 从原交班核验入口凭原件重新签出首次存档。
+ * 需要重新出示真正的首次回执；凭据只给一份首档，用过即失效。
+ */
+export function resumeHandover(
+  docket: Docket,
+  handoverId: string,
+  receiptInput: string,
+  claim: HandoverClaim,
+  actor: string,
+  date: string,
+): ArchiveCredential {
+  const handover = docket.handovers.find(item => item.id === handoverId)
+  if (!handover) throw new Error('没有找到这份交班核验凭据')
+  if (handover.state === '已使用') throw new Error('这份续办凭据已经用掉，首次存档已经办结；请回到台账核对，不要重复出具凭据')
+  if (handover.state === '已失效') throw new Error('这份续办凭据已经失效，请重新核验真正的首次回执')
+  const delivery = findDelivery(docket, handover.reference)
+  if (delivery.archive || delivery.archivedAt) throw new Error('该签发件已经归档，这份续办凭据不能再出具首档')
+  if (delivery.copyDigest && delivery.copyDigest !== handover.copyDigest) {
+    throw new Error('该签发件已按另一份交付件办结，这份续办凭据对应不上实际交付件')
+  }
+  let raw: Receipt
+  try {
+    raw = JSON.parse(receiptInput) as Receipt
+  } catch {
+    throw new Error('收件回执需要使用 JSON 格式')
+  }
+  if (raw.reference !== handover.reference) throw new Error('这份回执对应的不是待续办的签发件')
+  if (raw.copyDigest !== handover.receiptCopyDigest) {
+    throw new Error('这份回执不是本次现场核验的首次回执；补充件的回执不能替换首次回执')
+  }
+  const acknowledgedAt = timestamp(raw.acknowledgedAt)
+  if (acknowledgedAt !== handover.receiptAcknowledgedAt) {
+    throw new Error('这份回执不是现场核验的首次回执；补充件的回执不能替换首次回执')
+  }
+  if (delivery.acknowledgedAt && delivery.acknowledgedAt !== acknowledgedAt) {
+    throw new Error('该签发件已登记另一笔正式签收，不能按这份续办凭据出档')
+  }
+  if (claim && typeof claim.checkedBy === 'string') {
+    handover.note = `${handover.note}${handover.note ? '；' : ''}${text(claim.checkedBy, '续办人', 80)}于${timestamp(claim.checkedAt)}续办`
+  }
+  delivery.receipt = { reference: handover.reference, copyDigest: handover.receiptCopyDigest, acknowledgedAt }
+  delivery.acknowledgedAt = acknowledgedAt
+  delivery.copyDigest = handover.copyDigest
+  const credential = archiveDelivery(docket, delivery, actor, date)
+  handover.state = '已使用'
+  handover.actualReceiptAcknowledgedAt = acknowledgedAt
+  handover.archivedAt = credential.archivedAt
+  handover.archivedBy = credential.archivedBy
+  return credential
+}
+
+export function checkHandoverReceipt(handover: HandoverCredential, receiptInput: string): boolean {
+  try {
+    const raw = JSON.parse(receiptInput) as Receipt
+    return raw.reference === handover.reference && raw.copyDigest === handover.receiptCopyDigest &&
+      raw.acknowledgedAt === handover.receiptAcknowledgedAt
+  } catch {
+    return false
+  }
+}
+
 export function acknowledge(docket: Docket, reference: string, date: string) {
   const delivery = findDelivery(docket, reference)
+  if (delivery.archivedAt) throw new Error('该签发件已经归档，不能再登记收件回执')
   if (!delivery.acknowledgedAt) delivery.acknowledgedAt = date
 }
 
-export function archiveCopy(docket: Docket, reference: string, date: string) {
+export function archiveCopy(docket: Docket, reference: string, date: string, actor = '') {
   const delivery = findDelivery(docket, reference)
   if (!delivery.acknowledgedAt) throw new Error('请先登记收件回执')
-  if (!delivery.archivedAt) delivery.archivedAt = date
+  archiveDelivery(docket, delivery, actor, date)
 }
 
-function findDelivery(docket: Docket, reference: string): Delivery {
-  const delivery = docket.deliveries.find(item => item.copy.reference === reference)
-  if (!delivery) throw new Error('请先选中要办理的签发件')
-  return delivery
+/**
+ * 登记一份补充签收（例如补充件回执）。只作为待复核记录，不改变首次正式回执。
+ */
+export function recordSupplement(
+  docket: Docket,
+  reference: string,
+  receipt: Receipt,
+  actor: string,
+  date: string,
+): Supplement {
+  const delivery = findDelivery(docket, reference)
+  if (receipt.reference !== reference) throw new Error('补充签收回执与签发件不匹配')
+  const duplicate = delivery.supplements.some(item => item.receipt.acknowledgedAt === receipt.acknowledgedAt &&
+    item.receipt.copyDigest === receipt.copyDigest && item.state !== '已撤回')
+  if (duplicate) throw new Error('这份补充签收已经登记')
+  const supplement: Supplement = {
+    id: newId('supplement'),
+    receipt: { ...receipt },
+    state: '待复核',
+    recordedAt: date,
+    recordedBy: actor,
+    withdrawal: null,
+  }
+  delivery.supplements.push(supplement)
+  return supplement
+}
+
+export function findSupplement(delivery: Delivery, supplementId: string): Supplement {
+  const supplement = delivery.supplements.find(item => item.id === supplementId)
+  if (!supplement) throw new Error('没有找到这份补充签收')
+  return supplement
+}
+
+/**
+ * 撤回一份补充签收。撤回理由只留在经办记录里；首次正式回执与首档不受影响。
+ */
+export function withdrawSupplement(docket: Docket, supplementId: string, reason: string, actor: string, date: string) {
+  for (const delivery of docket.deliveries) {
+    const supplement = delivery.supplements.find(item => item.id === supplementId)
+    if (!supplement) continue
+    if (supplement.state === '已撤回') throw new Error('这份补充签收已经撤回')
+    if (supplement.state === '已确认') throw new Error('这份补充签收已复核确认，不能撤回，请另办更正')
+    supplement.withdrawal = { reason: text(reason, '撤回理由', 500), withdrawnAt: date, withdrawnBy: actor }
+    supplement.state = '已撤回'
+    return supplement
+  }
+  throw new Error('没有找到这份补充签收')
+}
+
+export function findHandover(docket: Docket, id: string): HandoverCredential | undefined {
+  return docket.handovers.find(item => item.id === id)
+}
+
+function newId(prefix: string): string {
+  const source = globalThis.crypto
+  if (source && typeof source.randomUUID === 'function') return `${prefix}-${source.randomUUID()}`
+  return `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`
 }
 
 function timestamp(value: unknown): string {
@@ -189,12 +539,17 @@ export async function makeReceipt(copy: Copy): Promise<Receipt> {
 }
 
 export async function verifyReceipt(input: string, copy: Copy): Promise<Receipt> {
-  const raw = parseDocument(input, '收件回执')
+  const raw = parseDocument(input, '收件回执', maxReceiptSize)
   const digest = await copyDigest(copy)
   if (raw.reference !== copy.reference || raw.copyDigest !== digest) throw new Error('该回执与选中的签发件不匹配')
   const acknowledgedAt = timestamp(raw.acknowledgedAt)
   if (acknowledgedAt < copy.issuedAt) throw new Error('收件时间早于签发时间')
   return { reference: copy.reference, copyDigest: digest, acknowledgedAt }
+}
+
+/** 供界面把当前交付件钉在草稿上的摘要。 */
+export async function digestOf(copy: Copy): Promise<string> {
+  return copyDigest(copy)
 }
 
 async function copyDigest(copy: Copy): Promise<string> {
@@ -293,7 +648,7 @@ export function readDispatchFile(input: string): DispatchFile {
   return { batch, recipient, copies }
 }
 
-export function downloadJson(value: Copy | Receipt | ReturnedEdit | DispatchFile, filename: string) {
+export function downloadJson(value: Copy | Receipt | ReturnedEdit | DispatchFile | HandoverCredential, filename: string) {
   const body = JSON.stringify(value, null, 2)
   const url = URL.createObjectURL(new Blob([body], { type: 'application/json' }))
   const anchor = document.createElement('a')
@@ -306,3 +661,4 @@ export function downloadJson(value: Copy | Receipt | ReturnedEdit | DispatchFile
 export function downloadCopy(copy: Copy) {
   downloadJson(copy, `${copy.documentId}-${copy.revision}.json`)
 }
+

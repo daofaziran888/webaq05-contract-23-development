@@ -9,7 +9,11 @@
         <option v-for="item in bundle" :key="item.reference" :value="item.reference">{{ item.reference }}</option>
       </select>
     </label>
+    <button class="btn" type="button" @click="refreshLedger">刷新经办台账凭据</button>
     <p v-if="message" role="status">{{ message }}</p>
+    <p v-if="ledger" class="reader-ledger" :class="{ matched: ledger.matched }" role="status">
+      {{ ledger.text }}
+    </p>
     <article v-if="copy" aria-label="收到的交付件">
       <h3>{{ copy.reference }}</h3>
       <p>交付对象 {{ copy.counterparty }}</p>
@@ -31,9 +35,11 @@
 </template>
 
 <script setup lang="ts">
-import { ref } from 'vue'
+import { ref, watch } from 'vue'
 import ContractSections from '@/components/ContractSections.vue'
-import { downloadJson, makeReceipt, makeReturnedEdit, readCopy, readDispatchFile } from '@/domain/material-circulation'
+import {
+  digestOf, downloadJson, findDelivery, loadDocket, makeReceipt, makeReturnedEdit, readCopy, readDispatchFile,
+} from '@/domain/material-circulation'
 import type { Copy } from '@/domain/material-circulation'
 
 const copy = ref<Copy | null>(null)
@@ -43,7 +49,44 @@ const reference = ref('')
 const busy = ref(false)
 const sectionId = ref('')
 const replacement = ref('')
+const ledger = ref<{ matched: boolean; text: string } | null>(null)
 let selection = 0
+
+function display(value: string | null | undefined): string {
+  if (!value) return '未登记'
+  const date = new Date(value)
+  return Number.isFinite(date.valueOf()) ? date.toISOString().replace('T', ' ').slice(0, 19) + 'Z' : value
+}
+
+function short(value: string | null | undefined): string {
+  if (!value) return '—'
+  return value.length > 16 ? `${value.slice(0, 16)}…` : value
+}
+
+/** 台账显示的最新收件与存档凭据；两个标签刷新后读到的是同一份实件记录。 */
+async function refreshLedger() {
+  const selected = copy.value
+  if (!selected) {
+    ledger.value = null
+    return
+  }
+  try {
+    const delivery = findDelivery(loadDocket(localStorage), selected.reference)
+    const digest = await digestOf(selected)
+    if (copy.value !== selected) return
+    const matched = !delivery.copyDigest || delivery.copyDigest === digest
+    ledger.value = {
+      matched,
+      text: matched
+        ? `${delivery.copy.reference} 交付件 ${short(digest)} · 收件回执 ${short(delivery.receipt?.copyDigest)} · 收件 ${display(delivery.acknowledgedAt)} · 存档 ${display(delivery.archivedAt)}`
+        : `${delivery.copy.reference} 台账对应的不是这份交付副本，请用同一份签发件重新查询。`,
+    }
+  } catch (error) {
+    ledger.value = { matched: false, text: error instanceof Error ? error.message : '经办台账无法读取' }
+  }
+}
+
+watch(copy, () => { void refreshLedger() })
 
 function resetCopy() {
   copy.value = null
@@ -55,6 +98,7 @@ function resetCopy() {
 function selectDispatchCopy() {
   selection++
   resetCopy()
+  ledger.value = null
   copy.value = bundle.value.find(item => item.reference === reference.value) ?? null
 }
 
@@ -85,6 +129,7 @@ async function openCopy(event: Event) {
   if (!file) return
   const request = ++selection
   resetCopy()
+  ledger.value = null
   bundle.value = []
   reference.value = ''
   target.value = ''
